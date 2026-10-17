@@ -42,8 +42,12 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 MODEL_NAME = "all-MiniLM-L6-v2"
-VECTOR_INDEX_PATH = Path(__file__).parent.parent.parent.parent / "db" / "vector_index.faiss"
-VECTOR_KEYS_PATH = Path(__file__).parent.parent.parent.parent / "db" / "vector_index_keys.json"
+# Use CWD-relative paths so the same code works both in Docker (CWD=/app, volume
+# mounted at /app/db/) and in any other uvicorn launch context.  4-parent traversal
+# from this file's location reaches the filesystem root inside Docker containers,
+# which is wrong; DATABASE_URL already uses the same CWD convention.
+VECTOR_INDEX_PATH = Path("db") / "vector_index.faiss"
+VECTOR_KEYS_PATH = Path("db") / "vector_index_keys.json"
 BATCH_SIZE = 100  # Embed tracks in batches to manage memory
 
 # ---------------------------------------------------------------------------
