@@ -771,16 +771,17 @@ async def build_prompt(
         Tuple of (system_prompt, user_message) ready for the LLM.
     """
     logger.info("BUILD_PROMPT | START | user_prompt=%r | track_count=%d", user_prompt, track_count)
-    
+
     genre_hint = intent.genre_hint if intent else None
+    vector_query = build_vector_query(intent, user_prompt) if intent else None
     context_pool = await build_context_pool(
-        session, search_terms, genre_hint=genre_hint
+        session, search_terms, vector_query=vector_query, genre_hint=genre_hint
     )
     system_prompt = build_system_prompt(context_pool, track_count, intent=intent)
     user_message = (
         f"Please create a {track_count}-track playlist for: {user_prompt}"
     )
-    
+
     logger.info("BUILD_PROMPT | COMPLETE | user_message_len=%d", len(user_message))
-    
+
     return system_prompt, user_message
