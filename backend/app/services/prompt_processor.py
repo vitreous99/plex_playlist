@@ -14,7 +14,7 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from ollama import AsyncClient
 from sqlalchemy import select
@@ -28,6 +28,7 @@ from app.services.library_search import (
     get_distinct_artists,
     get_distinct_genres,
     get_artists_by_genres,
+    get_random_sample_tracks,
     search_tracks_by_keywords,
 )
 from app.services.vector_index import search_vector_index
@@ -173,30 +174,33 @@ async def parse_intent(user_prompt: str) -> PlaylistIntent:
     return intent
 
 
-def build_vector_query(intent: PlaylistIntent, fallback: str) -> str:
+def build_vector_query(intent: PlaylistIntent, fallback: str) -> str | None:
     """Build a musical vocabulary query string for vector search from extracted intent.
 
     Combines non-empty intent fields (mood, tempo, genre_hint) into a short phrase
     aligned with the vocabulary used in vector index track descriptions
     (e.g. "Genre: Ambient | Mood: Contemplative").
 
-    Falls back to the raw user prompt only if all intent fields are empty, which
-    preserves the old behavior for queries with direct musical vocabulary.
+    Returns None when all intent fields are empty — the caller should treat this
+    as a "null intent" signal and use random sampling instead of vector search.
+    Passing a raw non-musical prompt (e.g. "play the plex") as a FAISS query
+    produces near-zero scores against music-vocabulary embeddings and then
+    falls through to broken keyword-to-artist substring matching.
 
     Args:
         intent:   Extracted PlaylistIntent from parse_intent().
-        fallback: Raw user prompt to use if intent is completely empty.
+        fallback: Unused — kept for API compatibility.
 
     Returns:
-        A short musical term string suitable for FAISS vector search.
+        A short musical term string suitable for FAISS vector search, or None.
     """
     parts = [p for p in [intent.mood, intent.tempo, intent.genre_hint] if p]
     if parts:
         query = " ".join(parts)
         logger.info("VECTOR_QUERY | built from intent fields: %r", query)
         return query
-    logger.info("VECTOR_QUERY | intent fields all empty, using raw prompt as fallback")
-    return fallback
+    logger.info("VECTOR_QUERY | all intent fields empty — returning None (null-intent path)")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +360,48 @@ def build_term_extraction_prompt(user_prompt: str) -> str:
     """Builds the prompt to ask the LLM for database search terms."""
     return _TERM_EXTRACTOR_PROMPT.format(user_prompt=user_prompt)
 
+
+# ---------------------------------------------------------------------------
+# Context pool helpers
+# ---------------------------------------------------------------------------
+
+_MAX_PER_ARTIST_IN_CONTEXT = 2  # Cap to prevent one prolific artist dominating context
+
+
+def _tracks_to_strings_with_artist_cap(
+    tracks: Sequence[Track],
+    *,
+    max_per_artist: int = _MAX_PER_ARTIST_IN_CONTEXT,
+    limit: int = MAX_CONTEXT_ITEMS,
+) -> list[str]:
+    """Convert Track objects to display strings, capping tracks per artist.
+
+    Prevents a single prolific artist from dominating the sample_tracks
+    context block (which would bias the LLM toward that artist).
+
+    Args:
+        tracks:         Track objects to convert.
+        max_per_artist: Maximum tracks to include for any single artist.
+        limit:          Maximum total strings to return.
+
+    Returns:
+        List of formatted "Title — Artist [Album]" strings.
+    """
+    artist_counts: dict[str, int] = {}
+    result: list[str] = []
+    for t in tracks:
+        artist_key = (t.artist or "").lower()
+        if artist_counts.get(artist_key, 0) >= max_per_artist:
+            continue
+        artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
+        result.append(
+            f"{t.title} — {t.artist}" + (f" [{t.album}]" if t.album else "")
+        )
+        if len(result) >= limit:
+            break
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Context pool builder
 # ---------------------------------------------------------------------------
@@ -370,15 +416,29 @@ async def build_context_pool(
 ) -> dict[str, list[str]]:
     """Query the cache and return matching artists, genres, and sample tracks.
 
-    Phase 5 variant: Uses vector search (semantic similarity) instead of LIKE queries
-    if vector_query is provided. Falls back to keyword-based matching.
-    
-    If genre_hint is provided, prioritizes that genre in results.
+    Selection strategy (in priority order):
+      1. NULL INTENT (vector_query is None): random library sample via
+         get_random_sample_tracks(). Used when all intent fields are empty
+         so a non-musical prompt (e.g. "play the plex") doesn't corrupt
+         the artist list through substring matching.
+      2. VECTOR SEARCH (vector_query provided): semantic FAISS search.
+         Falls through to keyword search if fewer than _MIN_VECTOR_RESULTS
+         results exceed _MIN_VECTOR_SCORE.
+      3. KEYWORD FALLBACK: search_tracks_by_keywords() for sample tracks.
+         Artists are NEVER filtered by user keywords — only by genre_hint
+         when provided.
+
+    All three paths apply a per-artist cap on sample_tracks (max 2 tracks
+    per artist) to prevent a prolific library artist from dominating the
+    context window and biasing the LLM's selections.
+
+    If genre_hint is provided, matching genres are boosted to the front of
+    the genre list and artists are filtered to those in matching genres.
 
     Args:
         session:       Async DB session.
-        search_terms:  Smart search terms generated by the LLM (legacy support).
-        vector_query:  Optional semantic query string for vector search (Phase 5).
+        search_terms:  Keyword search terms (used only in fallback path 3).
+        vector_query:  Musical query for FAISS (None signals null intent).
         genre_hint:    Optional genre to prioritize (e.g., "hiphop", "jazz").
         on_event:      Optional callback for streaming events.
 
@@ -391,113 +451,127 @@ async def build_context_pool(
         vector_query,
         genre_hint,
     )
-    
-    all_artists = await get_distinct_artists(session)
-    all_genres = await get_distinct_genres(session)
-    
-    logger.info("CONTEXT_POOL | Available genres (%d): %s", len(all_genres), all_genres[:10])
-    
-    sample_tracks: list[str] = []
 
-    # Minimum similarity score to consider a vector search result relevant.
-    # Cosine similarity on normalized vectors: 0.25 filters near-random matches
-    # while still allowing loose semantic matches.
+    all_artists = await get_distinct_artists(session)  # already shuffled
+    all_genres = await get_distinct_genres(session)    # already shuffled
+
+    # Default to a random slice of all artists/genres — overridden below if
+    # genre_hint is provided or genre filtering applies
+    matching_artists: list[str] = all_artists[:MAX_CONTEXT_ITEMS]
+    matching_genres: list[str] = all_genres[:MAX_CONTEXT_ITEMS]
+
+    logger.info("CONTEXT_POOL | Available: %d artists, %d genres", len(all_artists), len(all_genres))
+
     _MIN_VECTOR_SCORE = 0.25
-    # Minimum number of qualifying results before we trust vector search over
-    # the keyword fallback. Below this, the query vocabulary likely didn't
-    # align well with the index and keyword search will do better.
     _MIN_VECTOR_RESULTS = 5
 
-    # Phase 5: Try vector search if query provided
-    if vector_query:
+    sample_tracks: list[str] = []
+
+    # ------------------------------------------------------------------
+    # Path 1: NULL INTENT — random library sample
+    # ------------------------------------------------------------------
+    if vector_query is None:
+        random_tracks = await get_random_sample_tracks(
+            session, limit=MAX_CONTEXT_ITEMS, max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT
+        )
+        sample_tracks = _tracks_to_strings_with_artist_cap(
+            random_tracks,
+            max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
+            limit=MAX_CONTEXT_ITEMS,
+        )
+        logger.info(
+            "CONTEXT_POOL | NULL_INTENT path → %d random tracks (no vector query)",
+            len(sample_tracks),
+        )
+
+    # ------------------------------------------------------------------
+    # Path 2: VECTOR SEARCH
+    # ------------------------------------------------------------------
+    else:
         try:
             rating_keys = search_vector_index(
                 vector_query,
-                top_k=MAX_CONTEXT_ITEMS,
+                top_k=MAX_CONTEXT_ITEMS * 3,  # over-fetch for artist-cap filtering
                 min_score=_MIN_VECTOR_SCORE,
             )
             if len(rating_keys) >= _MIN_VECTOR_RESULTS:
-                # Load Track objects from database
                 result = await session.execute(
                     select(Track).where(Track.rating_key.in_(rating_keys))
                 )
                 tracks = result.scalars().all()
-                sample_tracks = [
-                    f"{t.title} — {t.artist}" + (f" [{t.album}]" if t.album else "")
-                    for t in tracks
-                ]
-                logger.info(f"Vector search found {len(sample_tracks)} tracks for '{vector_query}'")
+                sample_tracks = _tracks_to_strings_with_artist_cap(
+                    tracks,
+                    max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
+                    limit=MAX_CONTEXT_ITEMS,
+                )
+                logger.info(
+                    "CONTEXT_POOL | VECTOR path → %d tracks for '%s'",
+                    len(sample_tracks),
+                    vector_query,
+                )
             else:
                 logger.info(
-                    f"Vector search returned only {len(rating_keys)} results above "
-                    f"score {_MIN_VECTOR_SCORE} for '{vector_query}'; "
-                    "falling back to keyword search."
+                    "CONTEXT_POOL | VECTOR path returned only %d results above "
+                    "score %.2f for '%s'; falling back to keyword search.",
+                    len(rating_keys),
+                    _MIN_VECTOR_SCORE,
+                    vector_query,
                 )
         except Exception as exc:
-            logger.warning(f"Vector search failed: {exc}; falling back to keyword search.")
-            sample_tracks = []
+            logger.warning(
+                "CONTEXT_POOL | Vector search failed (%s); falling back to keyword search.",
+                exc,
+            )
 
-    # Fallback: keyword-based search if vector search didn't return results
+    # ------------------------------------------------------------------
+    # Path 3: KEYWORD FALLBACK (no sample_tracks yet)
+    # ------------------------------------------------------------------
     if not sample_tracks and search_terms:
-        kw_lower = {k.lower() for k in search_terms}
+        # Over-fetch so the per-artist cap still yields MAX_CONTEXT_ITEMS entries
+        tracks = await search_tracks_by_keywords(
+            session, search_terms, limit=MAX_CONTEXT_ITEMS * 4
+        )
+        sample_tracks = _tracks_to_strings_with_artist_cap(
+            tracks,
+            max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
+            limit=MAX_CONTEXT_ITEMS,
+        )
+        logger.info(
+            "CONTEXT_POOL | KEYWORD path → %d tracks for terms %s",
+            len(sample_tracks),
+            search_terms,
+        )
 
-        matching_artists = [
-            a for a in all_artists
-            if any(kw in a.lower() for kw in kw_lower)
-        ][:MAX_CONTEXT_ITEMS]
-
-        matching_genres = [
-            g for g in all_genres
-            if any(kw in g.lower() for kw in kw_lower)
-        ][:MAX_CONTEXT_ITEMS]
-
-        tracks = await search_tracks_by_keywords(session, search_terms, limit=MAX_CONTEXT_ITEMS)
-        sample_tracks = [
-            f"{t.title} — {t.artist}" + (f" [{t.album}]" if t.album else "")
-            for t in tracks
-        ]
-    else:
-        # Extract artist/genre from sample tracks already loaded
-        matching_artists = list({t.artist for t in [
-            Track(artist=a, title="", rating_key=0)  # Dummy for type safety
-            for a in all_artists
-        ]})[:MAX_CONTEXT_ITEMS] if all_artists else []
-        matching_genres = all_genres[:MAX_CONTEXT_ITEMS] if all_genres else []
-
-    # If genre_hint provided, prioritize matching genre
+    # ------------------------------------------------------------------
+    # Genre hint: boost matching genres to front, filter artists by genre
+    # ------------------------------------------------------------------
     if genre_hint:
         genre_hint_lower = genre_hint.lower()
-        # Normalize genre hint: remove spaces, hyphens, parentheses
-        genre_hint_normalized = re.sub(r'[\s\-\(\)]', '', genre_hint_lower)
-        
-        # Find genres that match the hint (allowing flexible spacing/punctuation)
+        genre_hint_normalized = re.sub(r"[\s\-\(\)]", "", genre_hint_lower)
+
         matching_genre_for_hint = [
             g for g in all_genres
-            if genre_hint_normalized in re.sub(r'[\s\-\(\)]', '', g.lower())
+            if genre_hint_normalized in re.sub(r"[\s\-\(\)]", "", g.lower())
             or genre_hint_lower in g.lower()
         ]
         if matching_genre_for_hint:
-            # Re-prioritize genres with the matching one first
-            matching_genres = matching_genre_for_hint + [
-                g for g in matching_genres if g not in matching_genre_for_hint
-            ]
+            other_genres = [g for g in matching_genres if g not in matching_genre_for_hint]
+            matching_genres = (matching_genre_for_hint + other_genres)[:MAX_CONTEXT_ITEMS]
             logger.info(
-                f"Genre hint '{genre_hint}' matched {len(matching_genre_for_hint)} genres: {matching_genre_for_hint}"
+                "CONTEXT_POOL | Genre hint '%s' → %d matching genres: %s",
+                genre_hint,
+                len(matching_genre_for_hint),
+                matching_genre_for_hint,
             )
-            
-            # Get artists filtered by these genres
+
             genre_filtered_artists = await get_artists_by_genres(session, matching_genre_for_hint)
             if genre_filtered_artists:
                 matching_artists = genre_filtered_artists[:MAX_CONTEXT_ITEMS]
                 logger.info(
-                    f"Genre filter found {len(genre_filtered_artists)} artists for genres {matching_genre_for_hint}"
+                    "CONTEXT_POOL | Genre filter → %d artists for %s",
+                    len(genre_filtered_artists),
+                    matching_genre_for_hint,
                 )
-
-    # Broad fallback if no matches
-    if not matching_artists:
-        matching_artists = all_artists[:MAX_CONTEXT_ITEMS]
-    if not matching_genres:
-        matching_genres = all_genres[:MAX_CONTEXT_ITEMS]
 
     logger.info(
         "CONTEXT_POOL | COMPLETE | artists=%d | genres=%d | samples=%d",
@@ -540,9 +614,6 @@ Artists available in library:
 Genres available in library:
 {genres}
 
-Sample matching tracks from your search:
-{sample_tracks}
-
 ## Instructions
 - Select exactly {track_count} tracks from the user's library.
 - Suggest track titles and artists that exist in the context above.
@@ -550,11 +621,17 @@ Sample matching tracks from your search:
 - Match the user's tone and energy in your selections.
 - Provide a concise reasoning for each track (1-2 sentences).
 - Name the playlist based on the user's request, mood, or genre — NOT the current date or season unless the user explicitly mentioned a season or time of year.
+- No more than 2 tracks by the same artist.
 
 ## Negative Constraints (CRITICAL)
 - DO NOT include holiday-specific music (e.g., Christmas, Halloween, Thanksgiving) UNLESS the user explicitly requests it, or it perfectly matches the current season ({current_season}).
 - Respect all terms in the Exclusions list above.
 - If the prompt is broad (e.g., "rainy sunday afternoon"), default to universally appropriate tracks and avoid highly niche, depressing, or holiday-themed extremes.
+
+## Sample Tracks From Your Library
+The following tracks are confirmed to exist in the library. Prioritise selecting
+from this list, then supplement from the artists/genres above if needed.
+{sample_tracks}
 
 - Return ONLY a valid JSON object conforming to this schema:
 {schema}

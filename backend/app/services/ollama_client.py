@@ -62,18 +62,23 @@ async def _call_ollama(
         OllamaError: If the Ollama service returns an error.
     """
     schema = PlaylistResponse.model_json_schema()
-    
+
     logger.info(
         "LLM_CALL | attempt=%d/%d | track_count=%d | system_len=%d | user_len=%d",
         attempt, MAX_ATTEMPTS, track_count,
         len(system_prompt), len(user_message),
     )
-    
+
     try:
+        # temperature=0.7 for playlist generation: introduces healthy randomness
+        # to avoid deterministic same-playlist-every-time output (T=0 collapses
+        # diversity via greedy decoding). Intent parsing / seed selection remain
+        # at T=0 (reliability > creativity for those structured extractions).
         data = await llm.generate_structured(
             system_prompt=system_prompt,
             user_prompt=user_message,
-            schema=schema
+            schema=schema,
+            temperature=0.7,
         )
         playlist = PlaylistResponse.model_validate(data)
     except Exception as exc:
@@ -85,7 +90,7 @@ async def _call_ollama(
         "LLM_RESPONSE | attempt=%d | track_count=%d",
         attempt, len(playlist.tracks),
     )
-    
+
     return playlist
 
 

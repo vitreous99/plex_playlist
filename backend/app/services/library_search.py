@@ -60,7 +60,7 @@ async def search_tracks_by_keywords(
             )
         )
 
-    stmt = select(Track).where(or_(*conditions)).limit(limit)
+    stmt = select(Track).where(or_(*conditions)).order_by(func.random()).limit(limit)
     result = await session.execute(stmt)
     rows = result.scalars().all()
     logger.debug(
@@ -109,8 +109,9 @@ async def get_distinct_genres(session: AsyncSession) -> list[str]:
                 stripped = token.strip()
                 if stripped:
                     genre_set.add(stripped)
-    genres = sorted(genre_set, key=str.lower)
-    logger.debug("get_distinct_genres() → %d genres.", len(genres))
+    genres = list(genre_set)
+    random.shuffle(genres)
+    logger.debug("get_distinct_genres() → %d genres (shuffled).", len(genres))
     return genres
 
 
@@ -147,6 +148,52 @@ async def get_artists_by_genres(
     random.shuffle(artists)
     logger.debug("get_artists_by_genres(%s) → %d artists (shuffled).", genres, len(artists))
     return artists
+
+
+async def get_random_sample_tracks(
+    session: AsyncSession,
+    *,
+    limit: int = 40,
+    max_per_artist: int = 2,
+) -> Sequence[Track]:
+    """Return a random cross-library sample with at most max_per_artist tracks per artist.
+
+    Used when the user's intent is empty/generic and no semantic query is available.
+    Selects a larger random pool then trims to the per-artist cap so a single
+    prolific artist cannot dominate the context window.
+
+    Args:
+        session:        Async DB session.
+        limit:          Maximum number of tracks to return after capping.
+        max_per_artist: Maximum tracks per artist in the result (default 2).
+
+    Returns:
+        Sequence of Track ORM objects in random order.
+    """
+    # Over-fetch so the per-artist cap still yields `limit` diverse tracks
+    pool_size = limit * max(max_per_artist * 3, 6)
+    stmt = select(Track).order_by(func.random()).limit(pool_size)
+    result = await session.execute(stmt)
+    all_tracks = list(result.scalars().all())
+
+    # Apply per-artist cap
+    artist_counts: dict[str, int] = {}
+    capped: list[Track] = []
+    for track in all_tracks:
+        artist_key = (track.artist or "").lower()
+        count = artist_counts.get(artist_key, 0)
+        if count < max_per_artist:
+            capped.append(track)
+            artist_counts[artist_key] = count + 1
+        if len(capped) >= limit:
+            break
+
+    logger.debug(
+        "get_random_sample_tracks() → %d tracks (cap=%d/artist).",
+        len(capped),
+        max_per_artist,
+    )
+    return capped
 
 
 async def get_tracks_by_artist(

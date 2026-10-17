@@ -11,6 +11,7 @@ from app.models.tables import Track
 from app.services.library_search import (
     get_distinct_artists,
     get_distinct_genres,
+    get_random_sample_tracks,
     get_tracks_by_artist,
     search_tracks_by_keywords,
 )
@@ -111,10 +112,12 @@ async def test_get_distinct_artists_unique(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_distinct_artists_sorted(db_session: AsyncSession) -> None:
+async def test_get_distinct_artists_shuffled(db_session: AsyncSession) -> None:
+    """Artists are returned in random (shuffled) order, not alphabetical order."""
     await _seed_tracks(db_session)
     artists = await get_distinct_artists(db_session)
-    assert artists == sorted(artists, key=str.lower)
+    # Order may vary — verify content, not ordering
+    assert set(artists) == {"Queen", "Michael Jackson", "John Coltrane", "Miles Davis"}
 
 
 @pytest.mark.asyncio
@@ -141,10 +144,46 @@ async def test_get_distinct_genres_no_duplicates(db_session: AsyncSession) -> No
 
 
 @pytest.mark.asyncio
-async def test_get_distinct_genres_sorted(db_session: AsyncSession) -> None:
+async def test_get_distinct_genres_shuffled(db_session: AsyncSession) -> None:
+    """Genres are returned shuffled (random order), not alphabetically sorted."""
     await _seed_tracks(db_session)
     genres = await get_distinct_genres(db_session)
-    assert genres == sorted(genres, key=str.lower)
+    # Order may vary — verify content not ordering
+    assert "Rock" in genres
+    assert "Jazz" in genres
+    assert "Blues" in genres
+
+
+@pytest.mark.asyncio
+async def test_get_random_sample_tracks_returns_tracks(db_session: AsyncSession) -> None:
+    await _seed_tracks(db_session)
+    tracks = await get_random_sample_tracks(db_session, limit=10)
+    assert len(tracks) > 0
+
+
+@pytest.mark.asyncio
+async def test_get_random_sample_tracks_per_artist_cap(db_session: AsyncSession) -> None:
+    """At most max_per_artist tracks from the same artist appear in results."""
+    await _seed_tracks(db_session)
+    tracks = await get_random_sample_tracks(db_session, limit=10, max_per_artist=1)
+    artist_counts: dict[str, int] = {}
+    for t in tracks:
+        artist_counts[t.artist] = artist_counts.get(t.artist, 0) + 1
+    assert all(count <= 1 for count in artist_counts.values())
+
+
+@pytest.mark.asyncio
+async def test_get_random_sample_tracks_limit(db_session: AsyncSession) -> None:
+    """Result never exceeds the requested limit."""
+    await _seed_tracks(db_session)
+    tracks = await get_random_sample_tracks(db_session, limit=2, max_per_artist=2)
+    assert len(tracks) <= 2
+
+
+@pytest.mark.asyncio
+async def test_get_random_sample_tracks_empty_db(db_session: AsyncSession) -> None:
+    tracks = await get_random_sample_tracks(db_session)
+    assert list(tracks) == []
 
 
 @pytest.mark.asyncio

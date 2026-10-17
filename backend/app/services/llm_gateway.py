@@ -8,28 +8,40 @@ import json
 import logging
 from typing import Any, Optional
 
-from google import genai
+try:
+    from google import genai as _google_genai
+    _GEMINI_AVAILABLE = True
+except ImportError:
+    _google_genai = None  # type: ignore[assignment]
+    _GEMINI_AVAILABLE = False
+
 from ollama import AsyncClient as OllamaAsyncClient
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+
 class LLMClient:
     """Unified client for interacting with Gemini (primary) and Ollama (fallback)."""
-    
+
     def __init__(self):
-        self.use_gemini = bool(settings.GEMINI_API_KEY)
+        self.use_gemini = bool(settings.GEMINI_API_KEY) and _GEMINI_AVAILABLE
         self.gemini_client = None
         self.ollama_client = OllamaAsyncClient(host=settings.OLLAMA_BASE_URL)
-        
+
         if self.use_gemini:
             try:
-                self.gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
+                self.gemini_client = _google_genai.Client(api_key=settings.GEMINI_API_KEY)
                 logger.info(f"Initialized Gemini client with model: {settings.GEMINI_MODEL}")
             except Exception as e:
                 logger.error(f"Failed to initialize Gemini client: {e}. Falling back to Ollama.")
                 self.use_gemini = False
+        elif settings.GEMINI_API_KEY and not _GEMINI_AVAILABLE:
+            logger.warning(
+                "GEMINI_API_KEY is set but google-generativeai is not installed. "
+                "Falling back to Ollama."
+            )
 
     async def generate_structured(
         self, 
@@ -49,8 +61,8 @@ class LLMClient:
                     model=settings.GEMINI_MODEL,
                     contents=combined_prompt,
                     config={
-                        'response_mime_type': 'application/json',
-                        'temperature': temperature,
+                        "response_mime_type": "application/json",
+                        "temperature": temperature,
                     }
                 )
                 
