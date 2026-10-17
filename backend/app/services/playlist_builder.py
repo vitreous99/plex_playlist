@@ -11,7 +11,7 @@ from plexapi.audio import Track as PlexTrack
 from app.services.ollama_client import generate_playlist
 from app.services.track_matcher import match_tracks
 from app.services.sonic_engine import expand_with_sonic_similarity, build_sonic_adventure
-from app.services.prompt_processor import extract_keywords, build_context_pool, build_system_prompt, parse_intent
+from app.services.prompt_processor import extract_keywords, build_context_pool, build_system_prompt, parse_intent, build_vector_query
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ async def build_playlist(
     context_pool = await build_context_pool(
         session,
         keywords,
-        vector_query=prompt,
+        vector_query=build_vector_query(intent, prompt),
         genre_hint=intent.genre_hint or None,
         on_event=on_event,
     )

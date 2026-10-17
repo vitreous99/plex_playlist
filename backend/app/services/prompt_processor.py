@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.schemas import PlaylistIntent, PlaylistResponse, SeedSelection
 from app.models.tables import Track
+from app.services.llm_gateway import llm
 from app.services.library_search import (
     get_distinct_artists,
     get_distinct_genres,
@@ -86,9 +87,9 @@ _INTENT_PARSER_PROMPT = """\
 Analyze the user's music playlist request and extract a structured intent.
 
 Return a JSON object with:
-- mood: Emotional vibe (e.g., "relaxed", "energetic", "melancholic", "happy"). Leave EMPTY if not explicitly mentioned.
-- tempo: Tempo preference (e.g., "slow", "medium", "fast"). Leave EMPTY if not explicitly mentioned.
-- genre_hint: Optional primary genre (e.g., "jazz", "rock", "hiphop", "ambient"). If user mentions ANY music genre/style, extract it here. Leave empty if no genre requested.
+- mood: Emotional vibe (e.g., "relaxed", "energetic", "melancholic", "focused", "happy"). Use BOTH explicit mentions AND contextual signals (see rules below).
+- tempo: Tempo preference (e.g., "slow", "medium", "fast"). Use BOTH explicit mentions AND contextual signals.
+- genre_hint: Optional primary genre (e.g., "jazz", "rock", "hiphop", "ambient", "electronic"). If user mentions ANY music genre/style, extract it here. Leave empty if no genre requested.
 - tone: Attitude/tone from language and word choice. Detect:
   * "playful" - casual slang ("yo", "gimme", "hook me up"), lowercase, exclamation marks, fun vibes
   * "serious" - formal language ("I need", "please", "I'd like"), proper grammar
@@ -104,17 +105,35 @@ Return a JSON object with:
 
 CRITICAL RULES:
 1. GENRE DETECTION: If user says "hiphop", "hip-hop", "rap", "r&b", "trap", "jazz", "rock", "pop", "metal", "indie", "electronic", "ambient", "lo-fi", etc., extract it as genre_hint.
-2. Only populate mood/tempo if EXPLICITLY stated in request. Do NOT infer defaults.
+2. TWO-TIER MOOD/TEMPO DETECTION:
+   Tier 1 — EXPLICIT: Direct musical words ("relaxed", "energetic", "slow", "fast") → map directly.
+   Tier 2 — CONTEXTUAL: Infer from activity, theme, or setting signals when no explicit words present:
+   * Activity signals: "while I read/study/work/focus" → mood: "focused", tempo: "slow"
+   * Activity signals: "while I exercise/run/workout" → mood: "energetic", tempo: "fast"
+   * Activity signals: "while I sleep/fall asleep/wind down" → mood: "calm", tempo: "slow"
+   * Activity signals: "while I cook/clean/do chores" → mood: "upbeat", tempo: "medium"
+   * Activity signals: "while I drive/commute/road trip" → mood: "energetic", tempo: "medium"
+   * Activity signals: "party/celebration/dancing" → mood: "energetic", tempo: "fast"
+   * Thematic signals: "book/article about AI/technology/future/science" → genre_hint: "electronic" if no genre given, mood: "contemplative"
+   * Thematic signals: "nature/outdoors/hiking" → mood: "relaxed"
+   * Thematic signals: "meditation/yoga/mindfulness" → mood: "calm", genre_hint: "ambient" if no genre given
+   * Setting signals: "saturday/sunday afternoon" → mood: "relaxed" if no other mood signal
+   * Setting signals: "late night/midnight" → mood: "mellow"
+   * Setting signals: "morning/waking up" → mood: "upbeat"
 3. TONE DETECTION: Analyze word choice, punctuation, capitalization, and phrasing to detect attitude.
 4. If user asks to avoid something (e.g., "no sad songs", "no christmas"), populate exclude.
 5. Return ONLY valid JSON conforming to the schema.
 
 Examples:
 - "yo play me some true hiphop" → {{"mood": "", "tempo": "", "genre_hint": "hiphop", "tone": "playful", "formality": "slang", "exclude": []}}
-- "I need classical music for focus" → {{"mood": "", "tempo": "", "genre_hint": "classical", "tone": "serious", "formality": "formal", "exclude": []}}
+- "I need classical music for focus" → {{"mood": "focused", "tempo": "slow", "genre_hint": "classical", "tone": "serious", "formality": "formal", "exclude": []}}
 - "relaxed jazz afternoon" → {{"mood": "relaxed", "tempo": "", "genre_hint": "jazz", "tone": "", "formality": "", "exclude": []}}
 - "GIMME METAL NOW" → {{"mood": "", "tempo": "fast", "genre_hint": "metal", "tone": "demanding", "formality": "slang", "exclude": []}}
 - "upbeat pop no sad stuff" → {{"mood": "upbeat", "tempo": "", "genre_hint": "pop", "tone": "casual", "formality": "", "exclude": ["sad"]}}
+- "music to listen to while I read a book about AI and the future" → {{"mood": "focused", "tempo": "slow", "genre_hint": "electronic", "tone": "casual", "formality": "casual", "exclude": []}}
+- "something to put on for a saturday afternoon" → {{"mood": "relaxed", "tempo": "", "genre_hint": "", "tone": "casual", "formality": "casual", "exclude": []}}
+- "playlist for my morning run" → {{"mood": "energetic", "tempo": "fast", "genre_hint": "", "tone": "casual", "formality": "casual", "exclude": []}}
+- "wind down music before bed" → {{"mood": "calm", "tempo": "slow", "genre_hint": "ambient", "tone": "", "formality": "", "exclude": []}}
 
 User Request: "{user_prompt}"
 """
@@ -134,28 +153,50 @@ async def parse_intent(user_prompt: str) -> PlaylistIntent:
         PlaylistIntent with mood, tempo, genre_hint, exclude fields.
 
     Raises:
-        RuntimeError: If Ollama is unreachable or response is invalid JSON.
+        RuntimeError: If LLM is unreachable or response is invalid JSON.
     """
-    client = AsyncClient(host=settings.OLLAMA_BASE_URL)
     schema = PlaylistIntent.model_json_schema()
     prompt_text = _INTENT_PARSER_PROMPT.format(user_prompt=user_prompt)
 
     try:
-        response = await client.chat(
-            model=settings.DEFAULT_MODEL,
-            messages=[{"role": "user", "content": prompt_text}],
-            format=schema,
-            options={"temperature": 0},
+        data = await llm.generate_structured(
+            system_prompt="",
+            user_prompt=prompt_text,
+            schema=schema
         )
+        intent = PlaylistIntent.model_validate(data)
     except Exception as exc:
         logger.error(f"Failed to parse intent: {exc}")
         raise RuntimeError(f"Intent parsing failed: {exc}") from exc
 
-    raw = response.message.content
-    logger.debug(f"Intent parser response: {raw}")
-    intent = PlaylistIntent.model_validate(json.loads(raw))
     logger.info(f"Parsed intent: mood={intent.mood}, tempo={intent.tempo}, exclude={intent.exclude}")
     return intent
+
+
+def build_vector_query(intent: PlaylistIntent, fallback: str) -> str:
+    """Build a musical vocabulary query string for vector search from extracted intent.
+
+    Combines non-empty intent fields (mood, tempo, genre_hint) into a short phrase
+    aligned with the vocabulary used in vector index track descriptions
+    (e.g. "Genre: Ambient | Mood: Contemplative").
+
+    Falls back to the raw user prompt only if all intent fields are empty, which
+    preserves the old behavior for queries with direct musical vocabulary.
+
+    Args:
+        intent:   Extracted PlaylistIntent from parse_intent().
+        fallback: Raw user prompt to use if intent is completely empty.
+
+    Returns:
+        A short musical term string suitable for FAISS vector search.
+    """
+    parts = [p for p in [intent.mood, intent.tempo, intent.genre_hint] if p]
+    if parts:
+        query = " ".join(parts)
+        logger.info("VECTOR_QUERY | built from intent fields: %r", query)
+        return query
+    logger.info("VECTOR_QUERY | intent fields all empty, using raw prompt as fallback")
+    return fallback
 
 
 # ---------------------------------------------------------------------------
@@ -267,25 +308,15 @@ async def select_seeds(
         candidates_list=candidates_list,
     ) + genre_emphasis
 
-    client = AsyncClient(host=settings.OLLAMA_BASE_URL)
     schema = SeedSelection.model_json_schema()
 
     try:
-        response = await client.chat(
-            model=settings.DEFAULT_MODEL,
-            messages=[{"role": "user", "content": prompt_text}],
-            format=schema,
-            options={"temperature": 0},
+        data = await llm.generate_structured(
+            system_prompt="",
+            user_prompt=prompt_text,
+            schema=schema
         )
-    except Exception as exc:
-        logger.error(f"Failed to select seeds: {exc}")
-        # Fallback: return top 2
-        return filtered_candidates[:2]
-
-    raw = response.message.content
-    logger.debug(f"Seed selector response: {raw}")
-    try:
-        selection = SeedSelection.model_validate(json.loads(raw))
+        selection = SeedSelection.model_validate(data)
         # Map 1-based indices to Track objects
         selected = []
         for idx in selection.indices:
@@ -297,6 +328,10 @@ async def select_seeds(
         else:
             logger.warning("Selected indices out of range; using top 2 fallback.")
             return filtered_candidates[:2]
+    except Exception as exc:
+        logger.error(f"Failed to select seeds: {exc}")
+        # Fallback: return top 2
+        return filtered_candidates[:2]
     except Exception as exc:
         logger.warning(f"Seed selection parsing failed: {exc}; using fallback.")
         return filtered_candidates[:2]
@@ -364,11 +399,24 @@ async def build_context_pool(
     
     sample_tracks: list[str] = []
 
+    # Minimum similarity score to consider a vector search result relevant.
+    # Cosine similarity on normalized vectors: 0.25 filters near-random matches
+    # while still allowing loose semantic matches.
+    _MIN_VECTOR_SCORE = 0.25
+    # Minimum number of qualifying results before we trust vector search over
+    # the keyword fallback. Below this, the query vocabulary likely didn't
+    # align well with the index and keyword search will do better.
+    _MIN_VECTOR_RESULTS = 5
+
     # Phase 5: Try vector search if query provided
     if vector_query:
         try:
-            rating_keys = search_vector_index(vector_query, top_k=MAX_CONTEXT_ITEMS)
-            if rating_keys:
+            rating_keys = search_vector_index(
+                vector_query,
+                top_k=MAX_CONTEXT_ITEMS,
+                min_score=_MIN_VECTOR_SCORE,
+            )
+            if len(rating_keys) >= _MIN_VECTOR_RESULTS:
                 # Load Track objects from database
                 result = await session.execute(
                     select(Track).where(Track.rating_key.in_(rating_keys))
@@ -379,6 +427,12 @@ async def build_context_pool(
                     for t in tracks
                 ]
                 logger.info(f"Vector search found {len(sample_tracks)} tracks for '{vector_query}'")
+            else:
+                logger.info(
+                    f"Vector search returned only {len(rating_keys)} results above "
+                    f"score {_MIN_VECTOR_SCORE} for '{vector_query}'; "
+                    "falling back to keyword search."
+                )
         except Exception as exc:
             logger.warning(f"Vector search failed: {exc}; falling back to keyword search.")
             sample_tracks = []

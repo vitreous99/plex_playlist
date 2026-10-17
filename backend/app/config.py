@@ -5,6 +5,7 @@ Uses pydantic-settings to load and validate environment variables
 with sensible defaults for Docker Compose networking.
 """
 
+from typing import Optional
 from pydantic_settings import BaseSettings
 
 
@@ -21,10 +22,11 @@ class Settings(BaseSettings):
     PLEX_TOKEN: str = ""
     CLIENT_NAME: str = "PlexPlaylist"
 
-    # Ollama configuration
-    # App runs network_mode:host so Docker service names don't resolve; use 127.0.0.1.
+    # LLM configuration
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     DEFAULT_MODEL: str = "gemma:latest"
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-3-flash-preview"
 
     # ADB Bridge configuration
     ADB_BRIDGE_URL: str = "http://127.0.0.1:9001"

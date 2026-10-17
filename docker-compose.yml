@@ -4,7 +4,7 @@ services:
     container_name: plex-playlist-tailscale
     hostname: plex-playlist
     environment:
-      - TS_AUTHKEY=tskey-auth-kLzY5nugK321CNTRL-1W7NkoHFjKiF1YH4c8QjKi2qZRJkvQjQ
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_SERVE_CONFIG=/config/serve.json
     volumes:
@@ -19,7 +19,7 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
-    restart: unless-stopped  
+    restart: always
 
   app:
     build:
@@ -33,7 +33,7 @@ services:
       - .env
     volumes:
       - ./db:/app/db
-    restart: unless-stopped
+    restart: always
 
   frontend:
     image: nginx:alpine
@@ -48,7 +48,7 @@ services:
     extra_hosts:
       # ADDED: This allows Nginx to bridge out and talk to your host-mode app
       - "host.docker.internal:host-gateway"
-    restart: unless-stopped
+    restart: always
 
   adb-bridge:
     build:
@@ -68,7 +68,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
-    restart: unless-stopped
+    restart: always
 
 networks:
   internal:

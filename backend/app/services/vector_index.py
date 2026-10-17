@@ -226,6 +226,7 @@ def search_vector_index(
     top_k: int = 40,
     index_path: str | None = None,
     keys_path: str | None = None,
+    min_score: float = 0.0,
 ) -> list[int]:
     """Search the vector index for tracks semantically similar to query.
 
@@ -237,9 +238,11 @@ def search_vector_index(
         top_k:       Number of results to return (default 40).
         index_path:  Explicit path to vector_index.faiss (for testing / overrides singleton).
         keys_path:   Explicit path to vector_index_keys.json (for testing / overrides singleton).
+        min_score:   Minimum cosine similarity score (0.0–1.0) to include a result.
+                     Results below this threshold are filtered out. Default 0.0 (no filter).
 
     Returns:
-        List of rating_keys (Plex track IDs) ranked by similarity.
+        List of rating_keys (Plex track IDs) ranked by similarity, filtered by min_score.
 
     Raises:
         ImportError: If FAISS or sentence-transformers not installed.
@@ -273,11 +276,16 @@ def search_vector_index(
 
     distances, indices = index.search(query_embedding, min(top_k, index.ntotal))
 
-    # Map FAISS indices to rating_keys
-    result_keys = [rating_keys[int(idx)] for idx in indices[0] if idx < len(rating_keys)]
+    # Map FAISS indices to rating_keys, filtering by minimum similarity score
+    result_keys = [
+        rating_keys[int(idx)]
+        for score, idx in zip(distances[0], indices[0])
+        if idx < len(rating_keys) and float(score) >= min_score
+    ]
 
     logger.debug(
-        f"Vector search for '{query}': found {len(result_keys)} results. "
+        f"Vector search for '{query}': {len(result_keys)} results "
+        f"(min_score={min_score}). "
         f"Top 3 distances: {distances[0][:3]}"
     )
 

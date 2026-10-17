@@ -70,6 +70,7 @@ graph TD;
 - **GPU not detected:** Ensure the NVIDIA Container Toolkit is installed and configured for Docker.
 - **Client not found:** Ensure your Plex client is currently active on your network and not asleep (e.g., wake up your Apple TV or Shield).
 - **Empty library / No tracks:** Ensure your Plex server has a Music library and that the initial sync completed successfully.
+- **Tailscale URL unavailable:** Set a valid `TS_AUTHKEY` in `.env` and restart `ts-plex` (`docker compose up -d ts-plex`). If logs show `invalid key: API key does not exist`, rotate the key in Tailscale Admin and update `.env`.
 
 ## Configuration
 

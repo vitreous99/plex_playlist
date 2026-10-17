@@ -17,11 +17,8 @@ import json
 import logging
 from typing import Callable, Optional
 
-from ollama import AsyncClient, ResponseError
-
-from app.config import settings
 from app.models.schemas import PlaylistResponse, SuggestedTrack
-from app.trace import get_trace_id
+from app.services.llm_gateway import llm
 
 logger = logging.getLogger(__name__)
 
@@ -64,42 +61,29 @@ async def _call_ollama(
         json.JSONDecodeError: If the response is not valid JSON.
         OllamaError: If the Ollama service returns an error.
     """
-    client = AsyncClient(host=settings.OLLAMA_BASE_URL)
     schema = PlaylistResponse.model_json_schema()
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_message},
-    ]
     
     logger.info(
-        "LLM_CALL | attempt=%d/%d | model=%s | track_count=%d | system_len=%d | user_len=%d",
-        attempt, MAX_ATTEMPTS, settings.DEFAULT_MODEL, track_count,
+        "LLM_CALL | attempt=%d/%d | track_count=%d | system_len=%d | user_len=%d",
+        attempt, MAX_ATTEMPTS, track_count,
         len(system_prompt), len(user_message),
     )
     
     try:
-        response = await client.chat(
-            model=settings.DEFAULT_MODEL,
-            messages=messages,
-            format=schema,
-            options={"temperature": 0},
+        data = await llm.generate_structured(
+            system_prompt=system_prompt,
+            user_prompt=user_message,
+            schema=schema
         )
-    except ResponseError as exc:
-        raise OllamaError(
-            f"Ollama API error (attempt {attempt}): {exc}"
-        ) from exc
+        playlist = PlaylistResponse.model_validate(data)
     except Exception as exc:
         raise OllamaError(
-            f"Cannot reach Ollama at '{settings.OLLAMA_BASE_URL}' "
-            f"(attempt {attempt}): {exc}"
+            f"LLM API error (attempt {attempt}): {exc}"
         ) from exc
 
-    raw: str = response.message.content
-    playlist = PlaylistResponse.model_validate(json.loads(raw))
-    
     logger.info(
-        "LLM_RESPONSE | attempt=%d | response_len=%d | track_count=%d",
-        attempt, len(raw), len(playlist.tracks),
+        "LLM_RESPONSE | attempt=%d | track_count=%d",
+        attempt, len(playlist.tracks),
     )
     
     return playlist

@@ -145,6 +145,7 @@ async def build_playlist_streamed(
         parse_intent,
         build_context_pool,
         build_system_prompt,
+        build_vector_query,
         select_seeds,
     )
     from app.services.ollama_client import generate_playlist
@@ -196,33 +197,19 @@ async def build_playlist_streamed(
         intent = None
 
     # Phase 5: Vector fetch (semantic search)
+    _MIN_VECTOR_SCORE = 0.25
     step_start = datetime.now(timezone.utc)
     vector_query = None
     vector_candidates = []
     if intent:
-        # Build vector query: prioritize genre_hint if explicitly stated, else use mood/tempo
-        query_parts = []
-        if intent.genre_hint:
-            # Explicit genre request: emphasize it 3x for stronger signal
-            query_parts.append(intent.genre_hint)
-            query_parts.append(intent.genre_hint)  # Repeat for emphasis
-            if intent.mood:
-                query_parts.append(intent.mood)
-            if intent.tempo:
-                query_parts.append(intent.tempo)
-        else:
-            # No explicit genre: use mood/tempo as primary signals
-            if intent.mood:
-                query_parts.append(intent.mood)
-            if intent.tempo:
-                query_parts.append(intent.tempo)
-        
-        vector_query = " ".join(query_parts) if query_parts else None
-        
+        vector_query = build_vector_query(intent, prompt) or None
+
         try:
             from app.services.vector_index import search_vector_index
             if vector_query:
-                rating_keys = search_vector_index(vector_query, top_k=40)
+                rating_keys = search_vector_index(
+                    vector_query, top_k=40, min_score=_MIN_VECTOR_SCORE
+                )
             else:
                 rating_keys = []
             if rating_keys:
@@ -287,9 +274,14 @@ async def build_playlist_streamed(
         )
     )
 
-    # Build context pool (now with vector_query if available)
+    # Build context pool (now with vector_query and genre_hint if available)
     step_start = datetime.now(timezone.utc)
-    context_pool = await build_context_pool(session, keywords, vector_query=vector_query)
+    context_pool = await build_context_pool(
+        session,
+        keywords,
+        vector_query=vector_query,
+        genre_hint=intent.genre_hint if intent else None,
+    )
     step_ms = int((datetime.now(timezone.utc) - step_start).total_seconds() * 1000)
     on_event(
         StreamEvent(
@@ -309,8 +301,8 @@ async def build_playlist_streamed(
         )
     )
 
-    # Build system prompt
-    system_prompt = build_system_prompt(context_pool, track_count)
+    # Build system prompt (pass intent so mood/tone/genre populate correctly)
+    system_prompt = build_system_prompt(context_pool, track_count, intent=intent)
     on_event(
         StreamEvent(
             phase="prompt",
