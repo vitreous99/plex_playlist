@@ -196,70 +196,10 @@ async def build_playlist_streamed(
         logger.warning(f"Intent parsing failed: {e}; continuing with keyword extraction.")
         intent = None
 
-    # Phase 5: Vector fetch (semantic search)
-    _MIN_VECTOR_SCORE = 0.25
-    step_start = datetime.now(timezone.utc)
-    vector_query = None
-    vector_candidates = []
-    if intent:
-        vector_query = build_vector_query(intent, prompt) or None
+    # Compute vector query from intent (used by build_context_pool)
+    vector_query = build_vector_query(intent, prompt) or None if intent else None
 
-        try:
-            from app.services.vector_index import search_vector_index
-            if vector_query:
-                rating_keys = search_vector_index(
-                    vector_query, top_k=40, min_score=_MIN_VECTOR_SCORE
-                )
-            else:
-                rating_keys = []
-            if rating_keys:
-                result = await session.execute(
-                    select(Track).where(Track.rating_key.in_(rating_keys))
-                )
-                vector_candidates = list(result.scalars().all())
-                step_ms = int((datetime.now(timezone.utc) - step_start).total_seconds() * 1000)
-                on_event(
-                    StreamEvent(
-                        phase="prompt",
-                        step="vector_fetch",
-                        message=f"Found {len(vector_candidates)} semantically similar tracks",
-                        detail={
-                            "semantic_count": len(vector_candidates),
-                            "top_3": [t.title for t in vector_candidates[:3]],
-                        },
-                        timing_ms=step_ms,
-                        progress=0.08,
-                    )
-                )
-        except Exception as e:
-            logger.warning(f"Vector search failed: {e}; using keyword matching.")
-            vector_candidates = []
-
-    # Phase 5: Seed selection (pick 2-3 best for sonic expansion)
-    step_start = datetime.now(timezone.utc)
-    selected_seeds = []
-    if intent and vector_candidates:
-        try:
-            selected_seeds = await select_seeds(intent, vector_candidates)
-            step_ms = int((datetime.now(timezone.utc) - step_start).total_seconds() * 1000)
-            on_event(
-                StreamEvent(
-                    phase="prompt",
-                    step="seed_selected",
-                    message=f"Selected {len(selected_seeds)} seeds for expansion",
-                    detail={
-                        "seed_count": len(selected_seeds),
-                        "seed_titles": [t.title for t in selected_seeds],
-                    },
-                    timing_ms=step_ms,
-                    progress=0.12,
-                )
-            )
-        except Exception as e:
-            logger.warning(f"Seed selection failed: {e}; using top candidates.")
-            selected_seeds = vector_candidates[:2]
-
-    # Extract keywords (legacy support, for context pool)
+    # Extract keywords for multi-facet context pool
     step_start = datetime.now(timezone.utc)
     keywords = extract_keywords(prompt)
     step_ms = int((datetime.now(timezone.utc) - step_start).total_seconds() * 1000)
@@ -270,11 +210,11 @@ async def build_playlist_streamed(
             message=f"Extracted {len(keywords)} keywords",
             detail={"keywords": keywords},
             timing_ms=step_ms,
-            progress=0.15,
+            progress=0.12,
         )
     )
 
-    # Build context pool (now with vector_query and genre_hint if available)
+    # Build context pool (blends vector search + explicit holiday/keyword facets with [ID:...] tags)
     step_start = datetime.now(timezone.utc)
     context_pool = await build_context_pool(
         session,
@@ -301,8 +241,16 @@ async def build_playlist_streamed(
         )
     )
 
+    # Detect transition prompt early so we only request 2 endpoints if needed
+    is_transition = (
+        "start with" in prompt.lower() and "end with" in prompt.lower()
+    )
+    llm_seed_count = (
+        2 if is_transition else min(track_count, max(8, track_count // 2))
+    )
+
     # Build system prompt (pass intent so mood/tone/genre populate correctly)
-    system_prompt = build_system_prompt(context_pool, track_count, intent=intent)
+    system_prompt = build_system_prompt(context_pool, llm_seed_count, intent=intent)
     on_event(
         StreamEvent(
             phase="prompt",
@@ -320,14 +268,14 @@ async def build_playlist_streamed(
         StreamEvent(
             phase="llm",
             step="llm_call",
-            message="Calling LLM to generate suggestions...",
+            message=f"Selecting {llm_seed_count} core tracks from library pool...",
             progress=0.2,
         )
     )
 
     step_start = datetime.now(timezone.utc)
     playlist_response = await generate_playlist(
-        system_prompt, prompt, track_count, on_event=on_event
+        system_prompt, prompt, llm_seed_count, on_event=on_event
     )
     step_ms = int((datetime.now(timezone.utc) - step_start).total_seconds() * 1000)
 
@@ -397,14 +345,9 @@ async def build_playlist_streamed(
 
     step_start = datetime.now(timezone.utc)
 
-    # Detect transition prompt
-    is_transition = (
-        "start with" in prompt.lower() and "end with" in prompt.lower()
-    )
-
     try:
-        # Use Phase 5 seeds if available, else use matched tracks
-        expansion_seeds = selected_seeds if selected_seeds else matched
+        # Use LLM-matched tracks directly as seeds so all requested facets are preserved
+        expansion_seeds = matched
         
         if is_transition and len(matched) >= 2:
             logger.info("Transition prompt detected. Using Sonic Adventure.")
@@ -500,12 +443,16 @@ async def event_stream_generator(
             # Cache the result
             _cache_set(generation_id, playlist_response, final_tracks)
 
-            # Build reasoning lookup from LLM suggestions (case-insensitive)
+            # Build reasoning lookup from LLM suggestions (by rating_key and clean title)
+            import re as _re
             reasoning_map: dict[str, str] = {}
+            reasoning_by_id: dict[str, str] = {}
             for s in playlist_response.tracks:
-                key = s.title.strip().lower()
+                clean_t = _re.sub(r"^\[ID:\d+\]\s*", "", s.title).strip().lower()
                 if s.reasoning:
-                    reasoning_map[key] = s.reasoning
+                    reasoning_map[clean_t] = s.reasoning
+                    if s.rating_key is not None:
+                        reasoning_by_id[str(s.rating_key)] = s.reasoning
 
             # Build set of matched track rating keys for source tagging
             matched_rating_keys = set()
@@ -530,8 +477,11 @@ async def event_stream_generator(
                                 getattr(t, "grandparentTitle", None)
                                 or (t.artist if isinstance(getattr(t, "artist", None), str) else "")
                             ),
-                            "reasoning": reasoning_map.get(
-                                (t.title if hasattr(t, "title") else "").strip().lower(), ""
+                            "reasoning": (
+                                reasoning_by_id.get(str(getattr(t, "ratingKey", "")))
+                                or reasoning_map.get(
+                                    (t.title if hasattr(t, "title") else "").strip().lower(), ""
+                                )
                             ),
                             "source": "llm" if str(getattr(t, "ratingKey", "")) in matched_rating_keys else "sonic",
                         }

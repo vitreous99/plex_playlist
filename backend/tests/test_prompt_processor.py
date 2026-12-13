@@ -228,6 +228,40 @@ async def test_build_context_pool_keyword_artist_not_filtered_by_user_words(
     assert "Queen" in pool["artists"]
 
 
+async def test_build_context_pool_blends_explicit_holiday_tracks(
+    db_session: AsyncSession,
+) -> None:
+    """Explicit holiday keywords (e.g. 'christmas') must blend holiday tracks even when vector search returns jazz."""
+    from unittest.mock import patch
+    from app.models.tables import Track
+
+    db_session.add_all([
+        Track(rating_key=101, title="So What", artist="Miles Davis", album="Kind of Blue", genre="Jazz"),
+        Track(rating_key=102, title="Blue in Green", artist="Miles Davis", album="Kind of Blue", genre="Jazz"),
+        Track(rating_key=103, title="Take Five", artist="Dave Brubeck", album="Time Out", genre="Jazz"),
+        Track(rating_key=104, title="Autumn Leaves", artist="Bill Evans", album="Portrait in Jazz", genre="Jazz"),
+        Track(rating_key=105, title="My Favorite Things", artist="John Coltrane", album="My Favorite Things", genre="Jazz"),
+        Track(rating_key=201, title="White Christmas", artist="Bing Crosby", album="White Christmas", genre="Holiday"),
+        Track(rating_key=202, title="Christmas Time Is Here", artist="Vince Guaraldi Trio", album="A Charlie Brown Christmas", genre="Christmas Music"),
+    ])
+    await db_session.commit()
+
+    with patch(
+        "app.services.prompt_processor.search_vector_index",
+        return_value=[101, 102, 103, 104, 105],
+    ):
+        pool = await build_context_pool(
+            db_session,
+            search_terms=["christmas", "sunday", "morning", "jazz"],
+            vector_query="relaxed slow jazz",
+            genre_hint="jazz",
+        )
+
+    samples_joined = " | ".join(pool["sample_tracks"])
+    assert "White Christmas" in samples_joined or "Christmas Time Is Here" in samples_joined
+    assert "So What" in samples_joined or "Take Five" in samples_joined
+
+
 # ---------------------------------------------------------------------------
 # build_system_prompt()
 # ---------------------------------------------------------------------------

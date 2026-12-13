@@ -134,27 +134,45 @@ def expand_with_sonic_similarity(
     # Build the final list, starting with our seeds
     final_playlist: list[PlexTrack] = []
     seen_keys: set[int] = set()
+    artist_counts: dict[str, int] = {}
+    _MAX_PER_ARTIST = 2
+
+    def _artist_key(t: object) -> str:
+        gp = getattr(t, "grandparentTitle", None)
+        if isinstance(gp, str) and gp.strip():
+            return gp.strip().lower()
+        art = getattr(t, "artist", None)
+        if isinstance(art, str) and art.strip():
+            return art.strip().lower()
+        return ""
 
     for ptrack in plex_seeds:
         if ptrack.ratingKey not in seen_keys:
             final_playlist.append(ptrack)
             seen_keys.add(ptrack.ratingKey)
+            akey = _artist_key(ptrack)
+            if akey:
+                artist_counts[akey] = artist_counts.get(akey, 0) + 1
 
     if len(final_playlist) >= target_count:
         return final_playlist[:target_count]
 
     # Calculate how many similar tracks to request per seed to reach the target
     remaining = target_count - len(final_playlist)
-    per_seed = (remaining // len(plex_seeds)) + 2  # Request a bit extra for deduplication margin
+    per_seed = (remaining // len(plex_seeds)) + 4  # Extra margin for artist-cap deduplication
 
     logger.info(f"Expanding {len(plex_seeds)} seeds. Need {remaining} more tracks. Fetching ~{per_seed} per seed.")
 
+    seed_similar_lists: list[list[PlexTrack]] = []
     for seed_idx, ptrack in enumerate(plex_seeds):
         try:
             # Emit event safely if callback provided
             if on_event:
                 try:
-                    artist_name = getattr(ptrack.artist, 'title', 'Unknown') if hasattr(ptrack, 'artist') else "Unknown"
+                    artist_name = (
+                        getattr(ptrack, "grandparentTitle", None)
+                        or (getattr(ptrack.artist, 'title', 'Unknown') if hasattr(ptrack, 'artist') else "Unknown")
+                    )
                     on_event({
                         "phase": "sonic",
                         "step": f"sonic_seed_{seed_idx+1}",
@@ -176,31 +194,48 @@ def expand_with_sonic_similarity(
                 if not similar:
                     logger.debug(f"No similar tracks found for '{ptrack.title}'")
                     continue
+                seed_similar_lists.append(list(similar))
             except Exception as e:
                 logger.warning(f"sonicallySimilar failed for '{ptrack.title}': {e}")
                 continue
-            
-            # Process similar tracks with defensive checks
-            for sim_track in similar:
-                try:
-                    # Defensive check for ratingKey attribute
-                    if not hasattr(sim_track, 'ratingKey'):
-                        logger.debug(f"Skipping track without ratingKey: {sim_track}")
-                        continue
-                    
-                    track_key = sim_track.ratingKey
-                    if track_key not in seen_keys:
-                        final_playlist.append(sim_track)
-                        seen_keys.add(track_key)
-                        
-                        if len(final_playlist) >= target_count:
-                            return final_playlist[:target_count]
-                except Exception as e:
-                    logger.debug(f"Error processing similar track: {e}")
-                    continue
-                    
         except Exception as e:
             logger.warning(f"Could not expand from seed '{ptrack.title}': {e}")
+
+    # Round-robin across seeds so every seed contributes proportionally
+    overflow_tracks: list[PlexTrack] = []
+    max_len = max((len(lst) for lst in seed_similar_lists), default=0)
+    for pos in range(max_len):
+        for sim_list in seed_similar_lists:
+            if pos >= len(sim_list):
+                continue
+            sim_track = sim_list[pos]
+            try:
+                if not hasattr(sim_track, 'ratingKey'):
+                    continue
+                track_key = sim_track.ratingKey
+                if track_key in seen_keys:
+                    continue
+                akey = _artist_key(sim_track)
+                if akey and artist_counts.get(akey, 0) >= _MAX_PER_ARTIST:
+                    overflow_tracks.append(sim_track)
+                    continue
+                final_playlist.append(sim_track)
+                seen_keys.add(track_key)
+                if akey:
+                    artist_counts[akey] = artist_counts.get(akey, 0) + 1
+                if len(final_playlist) >= target_count:
+                    return final_playlist[:target_count]
+            except Exception as e:
+                logger.debug(f"Error processing similar track: {e}")
+                continue
+
+    # If still short of target_count, fill from artist-capped overflow
+    for sim_track in overflow_tracks:
+        if len(final_playlist) >= target_count:
+            break
+        if sim_track.ratingKey not in seen_keys:
+            final_playlist.append(sim_track)
+            seen_keys.add(sim_track.ratingKey)
 
     if len(final_playlist) > 1:
         final_playlist = _sort_by_bpm_arc(final_playlist, plex_seeds)

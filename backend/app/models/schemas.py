@@ -30,6 +30,10 @@ class SuggestedTrack(BaseModel):
         reasoning: Brief explanation of why this track was chosen.
     """
 
+    rating_key: Optional[int] = Field(
+        default=None,
+        description="Numeric track ID (from [ID:...] in Sample Tracks) when selecting from the library pool.",
+    )
     title: str = Field(..., description="Track title as it appears in the Plex library.")
     artist: str = Field(..., description="Artist name as it appears in the Plex library.")
     album: Optional[str] = Field(None, description="Album name (optional).")

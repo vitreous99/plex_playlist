@@ -75,3 +75,29 @@ async def test_track_matcher_unmatched_logged(db_session, caplog):
     assert len(matched) == 0
     assert len(unmatched) == 1
     assert "Unmatched track: 'Nonexistent Song' by 'Unknown Band'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_track_matcher_id_match(db_session):
+    track = Track(
+        rating_key=42,
+        title="Christmas Time Is Here (instrumental)",
+        artist="Vince Guaraldi",
+        album="A Charlie Brown Christmas",
+    )
+    db_session.add(track)
+    await db_session.commit()
+
+    suggestions = [
+        SuggestedTrack(
+            rating_key=42,
+            title="Christmas Time Is Here",
+            artist="Vince Guaraldi Trio",
+            reasoning="Classic holiday jazz",
+        )
+    ]
+
+    matched, unmatched = await match_tracks(db_session, suggestions)
+    assert len(matched) == 1
+    assert len(unmatched) == 0
+    assert matched[0].rating_key == 42

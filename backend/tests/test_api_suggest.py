@@ -9,8 +9,18 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import AsyncClient
 
-from app.models.schemas import PlaylistResponse, SuggestedTrack
+from app.models.schemas import PlaylistIntent, PlaylistResponse, SuggestedTrack
 from app.services.ollama_client import OllamaError
+
+
+@pytest.fixture(autouse=True)
+def mock_parse_intent():
+    with patch(
+        "app.api.suggest.parse_intent",
+        new_callable=AsyncMock,
+        return_value=PlaylistIntent(),
+    ):
+        yield
 
 
 def _make_playlist(track_count: int = 3) -> PlaylistResponse:

@@ -1,0 +1,23 @@
+# Architecture & Style Guidelines
+- Write concise, modular Python code inside `src/` and prefer composition over complex inheritance.
+- Always include explicit type hints (PEP 484) for function and class signatures.
+- Prefer standard library solutions before pulling in external dependencies.
+- Guard any heavy optional libraries (e.g., CUDA, unstructured) with `ImportError` fallbacks so Docker-filtered builds succeed.
+- Keep `docs/ARCHITECTURE.md` synchronized with any new core modules, ChromaDB collections, prompts, or commands (`pytest tests/test_documentation_sync.py -v`).
+
+# Environment & Docker Compliance
+- Always execute Python tooling, linters, and `pytest` inside `./venv` (`source venv/bin/activate`); never use global system Python.
+- ChromaDB (`8001`), Redis (`6380`), Tailscale, and Ollama (`11434`) must run strictly inside Docker containers—never natively on the host.
+- Before performing manual out-of-band edits to `data/sqlite/nyx_protocol.db` or turn counters, stop `nyx-app` first (`docker compose stop nyx-app`) to prevent the shutdown hook from overwriting changes.
+- If a local shell script fails with `Permission denied`, fix it permanently via `chmod +x <script>` rather than bypassing with `bash <script>`.
+
+# Docker Rebuild Safety Policy
+- Run `./rebuild.sh` in a dedicated terminal session and never run other commands in that session while a build is active.
+- For `./rebuild.sh --restart`, wait at least 45 seconds before probing health, and poll at most 3 times (initial delayed check + up to two checks spaced 20s apart).
+
+# Agentic Behavior
+- When encountering an error in the terminal, do not immediately rewrite the entire file. Read the traceback, identify the specific line, run the targeted test in isolation, and surgically apply the fix.
+- Prefer targeted test runs matching modified code rather than running the full global test suite by default.
+- Do not add conversational filler to code comments. Keep docstrings technical and strictly related to the I/O of the function.
+- Before running batch scripts that modify databases (e.g., ChromaDB or SQLite), ALWAYS write a dry-run log to the terminal first.
+- **Todo List Maintenance Rule**: Whenever you address or complete any task or enhancement in this codebase, you MUST read the `TODO.md` file in the root directory and delete the corresponding task(s) from the list.

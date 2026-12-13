@@ -49,12 +49,16 @@ async def build_playlist(
     
     # Build the system prompt from context
     keywords = extract_keywords(prompt)
-    intent = await parse_intent(prompt)
+    try:
+        intent = await parse_intent(prompt)
+    except Exception as exc:
+        logger.warning(f"Intent parsing failed in build_playlist: {exc}; continuing without intent.")
+        intent = None
     context_pool = await build_context_pool(
         session,
         keywords,
-        vector_query=build_vector_query(intent, prompt),
-        genre_hint=intent.genre_hint or None,
+        vector_query=build_vector_query(intent, prompt) if intent else None,
+        genre_hint=intent.genre_hint if intent and intent.genre_hint else None,
         on_event=on_event,
     )
     system_prompt = build_system_prompt(context_pool, seed_count, intent=intent)

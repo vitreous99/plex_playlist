@@ -5,6 +5,7 @@ Matches LLM generated track suggestions to real Plex tracks from the local SQLit
 """
 
 import logging
+import re
 from difflib import SequenceMatcher
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -47,9 +48,53 @@ async def match_tracks(
     matched_keys: set[int] = set()  # prevent the same DB row appearing twice
 
     for idx, suggestion in enumerate(suggestions):
+        clean_title = re.sub(r"^\[ID:\d+\]\s*", "", suggestion.title).strip()
+        rk = suggestion.rating_key
+        if rk is None:
+            id_match = re.match(r"^\[ID:(\d+)\]", suggestion.title.strip())
+            if id_match:
+                rk = int(id_match.group(1))
+
+        # Strategy 0: Direct ID lookup when rating_key is provided
+        if rk is not None:
+            stmt_id = select(Track).where(Track.rating_key == rk)
+            res_id = await session.execute(stmt_id)
+            id_track = res_id.scalars().first()
+            if id_track and (
+                string_similarity(clean_title, id_track.title) >= 0.5
+                or string_similarity(suggestion.artist, id_track.artist) >= 0.5
+            ):
+                if id_track.rating_key not in matched_keys:
+                    matched.append(id_track)
+                    matched_keys.add(id_track.rating_key)
+                logger.debug(
+                    f"ID matched [{rk}] '{id_track.title}' by '{id_track.artist}'"
+                )
+                if on_event:
+                    try:
+                        on_event({
+                            "phase": "matching",
+                            "step": f"track_{idx+1}_matched",
+                            "message": f"✓ Matched (ID): {id_track.title}",
+                            "detail": {
+                                "track_number": idx + 1,
+                                "suggested_title": clean_title,
+                                "suggested_artist": suggestion.artist,
+                                "matched_title": id_track.title,
+                                "matched_artist": id_track.artist,
+                                "match_type": "id-exact",
+                                "score": 1.0,
+                            },
+                            "timing_ms": 0,
+                            "progress": 0.5 + (0.25 * (idx / max(len(suggestions), 1))),
+                        })
+                    except Exception as e:
+                        logger.debug(f"Error emitting track_matched event: {e}")
+                continue
+
         # First try exact match by title and artist
         stmt = select(Track).where(
-            Track.title.ilike(suggestion.title),
+            Track.title.ilike(clean_title),
             Track.artist.ilike(suggestion.artist)
         )
         result = await session.execute(stmt)
@@ -178,7 +223,7 @@ async def match_tracks(
                     best_title_score = title_score
                     best_artist_match = artist_track
             
-            if best_artist_match and best_title_score >= 0.5:  # Lower threshold for artist-first match
+            if best_artist_match and best_title_score >= 0.72:  # Require genuine title similarity
                 logger.info(
                     f"Artist-first matched '{suggestion.title}' by '{suggestion.artist}' "
                     f"to '{best_artist_match.title}' by '{best_artist_match.artist}' "
@@ -210,7 +255,11 @@ async def match_tracks(
                 continue
         
         # If all strategies fail, try relaxed fuzzy match on best candidate found
-        if best_match and best_score >= 0.6:
+        if (
+            best_match
+            and best_score >= 0.68
+            and string_similarity(clean_title, best_match.title) >= 0.65
+        ):
             logger.info(f"Fuzzy matched (relaxed) '{suggestion.title}' by '{suggestion.artist}' "
                         f"to '{best_match.title}' by '{best_match.artist}' (score: {best_score:.2f})")
             if best_match.rating_key not in matched_keys:

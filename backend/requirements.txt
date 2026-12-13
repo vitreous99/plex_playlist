@@ -9,7 +9,8 @@ uvicorn[standard]>=0.24,<1.0
 # Plex media server interface
 PlexAPI>=4.15,<5.0
 
-# LLM inference via Ollama
+# LLM inference via Gemini (primary) and Ollama (fallback)
+google-genai>=1.0.0
 ollama>=0.3,<1.0
 
 # Data validation & structured output

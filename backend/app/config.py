@@ -22,9 +22,13 @@ class Settings(BaseSettings):
     PLEX_TOKEN: str = ""
     CLIENT_NAME: str = "PlexPlaylist"
 
-    # LLM configuration
+    # LLM configuration — Enterprise Vertex AI (primary) + shared hot Ollama (fallback)
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
-    DEFAULT_MODEL: str = "gemma:latest"
+    DEFAULT_MODEL: str = "gemma4:e4b"
+    GOOGLE_CLOUD_PROJECT: Optional[str] = None
+    GOOGLE_CLOUD_LOCATION: str = "global"
+    PLEX_PREFER_VERTEX: bool = True
+    PLEX_GCP_IMPERSONATE_SA: Optional[str] = None
     GEMINI_API_KEY: Optional[str] = None
     GEMINI_MODEL: str = "gemini-3-flash-preview"
 

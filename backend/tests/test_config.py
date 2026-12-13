@@ -5,29 +5,28 @@ Validates that the Settings model loads environment variables
 correctly and provides sensible defaults.
 """
 
-import os
-
 import pytest
 
 
 def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Settings should provide sensible defaults for Ollama and model.
-
-    We explicitly remove env vars that conftest sets so we can test
-    the real defaults baked into the Settings class.
-    """
+    """Settings should provide sensible defaults for Vertex AI and shared warm Ollama."""
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
 
     from app.config import Settings
 
     s = Settings(
+        _env_file=None,
         PLEX_URL="http://test:32400",
         PLEX_TOKEN="abc123",
     )
-    assert s.OLLAMA_BASE_URL == "http://ollama:11434"
-    assert s.DEFAULT_MODEL == "gemma"
+    assert s.OLLAMA_BASE_URL == "http://127.0.0.1:11434"
+    assert s.DEFAULT_MODEL == "gemma4:e4b"
     assert s.CLIENT_NAME == "PlexPlaylist"
+    assert s.PLEX_PREFER_VERTEX is True
+    assert s.GOOGLE_CLOUD_LOCATION == "global"
 
 
 def test_settings_override_via_env(monkeypatch: pytest.MonkeyPatch) -> None:

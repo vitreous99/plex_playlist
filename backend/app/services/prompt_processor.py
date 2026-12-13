@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 from datetime import datetime
 from typing import Callable, Optional, Sequence
@@ -37,6 +38,11 @@ from app.trace import get_trace_id
 logger = logging.getLogger(__name__)
 
 MAX_CONTEXT_ITEMS = 40
+
+_HOLIDAY_KEYWORDS = frozenset({
+    "christmas", "xmas", "holiday", "holidays", "hanukkah",
+    "kwanzaa", "halloween", "thanksgiving", "valentine", "valentines", "easter",
+})
 
 # Stopwords for keyword extraction
 _STOPWORDS = {
@@ -102,7 +108,7 @@ Return a JSON object with:
   * "formal" - uses polite, proper language ("please", "would you", "I would like")
   * "casual" - conversational, everyday speech
   Leave EMPTY if neutral.
-- exclude: List of terms to exclude (e.g., ["christmas", "sad"]).
+- exclude: List of terms to exclude ONLY if the user explicitly asks to avoid/exclude them (e.g., "no christmas", "avoid sad songs"). NEVER put requested genres, moods, or themes in exclude.
 
 CRITICAL RULES:
 1. GENRE DETECTION: If user says "hiphop", "hip-hop", "rap", "r&b", "trap", "jazz", "rock", "pop", "metal", "indie", "electronic", "ambient", "lo-fi", etc., extract it as genre_hint.
@@ -166,6 +172,30 @@ async def parse_intent(user_prompt: str) -> PlaylistIntent:
             schema=schema
         )
         intent = PlaylistIntent.model_validate(data)
+        if intent.exclude:
+            prompt_lower = user_prompt.lower()
+            negation_re = re.compile(
+                r"\b(?:no|not|without|avoid|except|exclude|skip|hate|don't|dont|never)\b"
+            )
+            filtered_exclude: list[str] = []
+            for term in intent.exclude:
+                term_lower = term.lower().strip()
+                if not term_lower:
+                    continue
+                # If the term appears in the prompt, only keep it as an exclusion
+                # when a negation word precedes it in the same clause.
+                idx = prompt_lower.find(term_lower)
+                if idx != -1:
+                    preceding = prompt_lower[max(0, idx - 30):idx]
+                    if not negation_re.search(preceding):
+                        logger.warning(
+                            "INTENT | Dropping hallucinated exclusion %r (no negation in %r)",
+                            term,
+                            user_prompt,
+                        )
+                        continue
+                filtered_exclude.append(term)
+            intent.exclude = filtered_exclude
     except Exception as exc:
         logger.error(f"Failed to parse intent: {exc}")
         raise RuntimeError(f"Intent parsing failed: {exc}") from exc
@@ -373,6 +403,7 @@ def _tracks_to_strings_with_artist_cap(
     *,
     max_per_artist: int = _MAX_PER_ARTIST_IN_CONTEXT,
     limit: int = MAX_CONTEXT_ITEMS,
+    include_id: bool = False,
 ) -> list[str]:
     """Convert Track objects to display strings, capping tracks per artist.
 
@@ -383,6 +414,7 @@ def _tracks_to_strings_with_artist_cap(
         tracks:         Track objects to convert.
         max_per_artist: Maximum tracks to include for any single artist.
         limit:          Maximum total strings to return.
+        include_id:     Whether to prefix each entry with [ID:<rating_key>].
 
     Returns:
         List of formatted "Title — Artist [Album]" strings.
@@ -390,12 +422,15 @@ def _tracks_to_strings_with_artist_cap(
     artist_counts: dict[str, int] = {}
     result: list[str] = []
     for t in tracks:
+        if not (t.title and t.title.strip()) or not (t.artist and t.artist.strip()):
+            continue
         artist_key = (t.artist or "").lower()
         if artist_counts.get(artist_key, 0) >= max_per_artist:
             continue
         artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
+        prefix = f"[ID:{t.rating_key}] " if include_id and t.rating_key is not None else ""
         result.append(
-            f"{t.title} — {t.artist}" + (f" [{t.album}]" if t.album else "")
+            f"{prefix}{t.title} — {t.artist}" + (f" [{t.album}]" if t.album else "")
         )
         if len(result) >= limit:
             break
@@ -478,6 +513,7 @@ async def build_context_pool(
             random_tracks,
             max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
             limit=MAX_CONTEXT_ITEMS,
+            include_id=True,
         )
         logger.info(
             "CONTEXT_POOL | NULL_INTENT path → %d random tracks (no vector query)",
@@ -498,11 +534,13 @@ async def build_context_pool(
                 result = await session.execute(
                     select(Track).where(Track.rating_key.in_(rating_keys))
                 )
-                tracks = result.scalars().all()
+                tracks = list(result.scalars().all())
+                random.shuffle(tracks)
                 sample_tracks = _tracks_to_strings_with_artist_cap(
                     tracks,
                     max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
                     limit=MAX_CONTEXT_ITEMS,
+                    include_id=True,
                 )
                 logger.info(
                     "CONTEXT_POOL | VECTOR path → %d tracks for '%s'",
@@ -528,19 +566,61 @@ async def build_context_pool(
     # ------------------------------------------------------------------
     if not sample_tracks and search_terms:
         # Over-fetch so the per-artist cap still yields MAX_CONTEXT_ITEMS entries
-        tracks = await search_tracks_by_keywords(
-            session, search_terms, limit=MAX_CONTEXT_ITEMS * 4
+        tracks = list(
+            await search_tracks_by_keywords(
+                session, search_terms, limit=MAX_CONTEXT_ITEMS * 4
+            )
         )
+        random.shuffle(tracks)
         sample_tracks = _tracks_to_strings_with_artist_cap(
             tracks,
             max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
             limit=MAX_CONTEXT_ITEMS,
+            include_id=True,
         )
         logger.info(
             "CONTEXT_POOL | KEYWORD path → %d tracks for terms %s",
             len(sample_tracks),
             search_terms,
         )
+
+    # ------------------------------------------------------------------
+    # Explicit holiday terms: blend matching holiday tracks into sample_tracks
+    # ------------------------------------------------------------------
+    holiday_terms = [t for t in search_terms if t.lower() in _HOLIDAY_KEYWORDS]
+    if holiday_terms:
+        holiday_tracks = list(
+            await search_tracks_by_keywords(
+                session, holiday_terms, limit=MAX_CONTEXT_ITEMS * 2
+            )
+        )
+        random.shuffle(holiday_tracks)
+        holiday_samples = _tracks_to_strings_with_artist_cap(
+            holiday_tracks,
+            max_per_artist=_MAX_PER_ARTIST_IN_CONTEXT,
+            limit=MAX_CONTEXT_ITEMS // 2,
+            include_id=True,
+        )
+        if holiday_samples:
+            seen: set[str] = set()
+            merged: list[str] = []
+            # Interleave holiday samples and existing samples so both are well represented
+            for idx in range(max(len(holiday_samples), len(sample_tracks))):
+                if idx < len(holiday_samples) and holiday_samples[idx] not in seen:
+                    seen.add(holiday_samples[idx])
+                    merged.append(holiday_samples[idx])
+                if idx < len(sample_tracks) and sample_tracks[idx] not in seen:
+                    seen.add(sample_tracks[idx])
+                    merged.append(sample_tracks[idx])
+                if len(merged) >= MAX_CONTEXT_ITEMS:
+                    break
+            sample_tracks = merged[:MAX_CONTEXT_ITEMS]
+            logger.info(
+                "CONTEXT_POOL | HOLIDAY blend → %d holiday tracks merged (total %d) for %s",
+                len(holiday_samples),
+                len(sample_tracks),
+                holiday_terms,
+            )
 
     # ------------------------------------------------------------------
     # Genre hint: boost matching genres to front, filter artists by genre
@@ -616,8 +696,8 @@ Genres available in library:
 
 ## Instructions
 - Select exactly {track_count} tracks from the user's library.
-- Suggest track titles and artists that exist in the context above.
-- Prioritise tracks matching the mood, genre, or feel of the user's request.
+- PRIORITISE selecting tracks directly from "Sample Tracks From Your Library" below. When you select a track from that list, set `rating_key` to its numeric ID (`[ID:...]`) and copy its exact `title` and `artist`.
+- If the user requests a mix or blend of themes/genres (e.g., Christmas mixed with Sunday morning jazz), select a balanced mix of tracks from EACH requested theme/genre.
 - Match the user's tone and energy in your selections.
 - Provide a concise reasoning for each track (1-2 sentences).
 - Name the playlist based on the user's request, mood, or genre — NOT the current date or season unless the user explicitly mentioned a season or time of year.
