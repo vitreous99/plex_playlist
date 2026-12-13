@@ -3,7 +3,7 @@
 # =============================================================================
 
 # Web framework
-fastapi>=0.104,<1.0
+fastapi>=0.165.2,<1.0
 uvicorn[standard]>=0.24,<1.0
 
 # Plex media server interface
