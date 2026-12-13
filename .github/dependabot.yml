@@ -4,14 +4,67 @@ updates:
     directory: "/backend"
     schedule:
       interval: "weekly"
+      day: "sunday"
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 5
+    assignees:
+      - "vitreous99"
+    groups:
+      backend-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/adb-bridge"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    assignees:
+      - "vitreous99"
+    groups:
+      adb-bridge-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "docker"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    assignees:
+      - "vitreous99"
+
+  - package-ecosystem: "docker"
+    directory: "/adb-bridge"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    assignees:
+      - "vitreous99"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "npm"
-    directory: "/frontend"
-    schedule:
-      interval: "weekly"
-open-pull-requests-limit: 5
-assignees:
-  - vitreous99
+      day: "sunday"
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    assignees:
+      - "vitreous99"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
