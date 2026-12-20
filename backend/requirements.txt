@@ -4,7 +4,7 @@
 
 # Web framework
 fastapi>=0.165.2,<1.0
-uvicorn[standard]>=0.24,<1.0
+uvicorn[standard]>=0.57.0,<1.0
 
 # Plex media server interface
 PlexAPI>=4.15,<5.0
