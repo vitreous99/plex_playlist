@@ -10,7 +10,7 @@ uvicorn[standard]>=0.24,<1.0
 PlexAPI>=4.15,<5.0
 
 # LLM inference via Gemini (primary) and Ollama (fallback)
-google-genai>=3.8.0
+google-genai>=3.9.0
 ollama>=0.3,<1.0
 
 # Data validation & structured output
